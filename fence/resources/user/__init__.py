@@ -57,22 +57,17 @@ def update_user_resource(username, resource):
 
 def update_user(current_session, additional_info):
     if not flask.current_app.mailchimp:
-        msg = "Mailchimp has not been set up correctly."
-        logger.error(msg)
-        # raise Exception(
-        #     "Mailchimp has not been set up correctly."
-        # )
+        logger.error("Mailchimp has not been set up correctly.")
 
     additional_info_tmp = (
         flask.g.user.additional_info.copy() if flask.g.user.additional_info else {}
     )
     additional_info_tmp.update(additional_info or {})
 
-    user = None
+    is_new_user = False
     try:
-        user = flask.current_app.arborist.get_user(flask.g.user.username)
-        msg = "User exists already, just an update."
-        logger.info(msg)
+        flask.current_app.arborist.get_user(flask.g.user.username)
+        logger.info("User exists already, just an update.")
     except ArboristError as e:
         if e.code != 404:
             raise
@@ -82,16 +77,27 @@ def update_user(current_session, additional_info):
             flask.g.user.username,
         )
         if not additional_info_tmp:
-            raise Exception("The user hasn't shared its information.")
-            
+            raise UserError("The user hasn't shared its information.")
+
         register_arborist_user(flask.g.user)
-        flask.current_app.mailchimp.subscribe(
-            email=flask.g.user.username,
-            first_name=additional_info_tmp.get("firstName", ""),
-            last_name=additional_info_tmp.get("lastName", "")
-        )
+        is_new_user = True
 
     udm.update_user(current_session, flask.g.user.username, additional_info_tmp)
+
+    # Subscribing to Mailchimp is best-effort: the user is already registered,
+    # so a missing configuration or a Mailchimp outage must not fail the request.
+    if is_new_user and flask.current_app.mailchimp:
+        try:
+            flask.current_app.mailchimp.subscribe(
+                email=flask.g.user.username,
+                first_name=additional_info_tmp.get("firstName", ""),
+                last_name=additional_info_tmp.get("lastName", ""),
+            )
+        except Exception:
+            logger.exception(
+                "Failed to subscribe %s to Mailchimp", flask.g.user.username
+            )
+
     return get_user_info(current_session, flask.g.user.username)
 
 

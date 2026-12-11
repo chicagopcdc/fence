@@ -55,24 +55,42 @@ def update_user_resource(username, resource):
         return get_user_info(user, session)
 
 
+MAILCHIMP_SUBSCRIBED_KEY = "mailchimp_subscribed"
+
+
+def _subscribe_to_mailchimp(current_session, username, info):
+    """
+    Best-effort Mailchimp subscription. The user is already registered, so a
+    Mailchimp outage must not fail the request. On success, record it so that
+    the subscription is not retried; on failure the flag stays False and a
+    later update will try again.
+    """
+    try:
+        flask.current_app.mailchimp.subscribe(
+            email=username,
+            first_name=info.get("firstName", ""),
+            last_name=info.get("lastName", ""),
+        )
+        udm.update_user(
+            current_session, username, {**info, MAILCHIMP_SUBSCRIBED_KEY: True}
+        )
+    except Exception:
+        logger.exception("Failed to subscribe %s to Mailchimp", username)
+
+
 def update_user(current_session, additional_info):
-    if not flask.current_app.mailchimp:
-        msg = "Mailchimp has not been set up correctly."
-        logger.error(msg)
-        # raise Exception(
-        #     "Mailchimp has not been set up correctly."
-        # )
+    mailchimp_configured = bool(flask.current_app.mailchimp)
+    if not mailchimp_configured:
+        logger.error("Mailchimp has not been set up correctly.")
 
     additional_info_tmp = (
         flask.g.user.additional_info.copy() if flask.g.user.additional_info else {}
     )
     additional_info_tmp.update(additional_info or {})
 
-    user = None
     try:
-        user = flask.current_app.arborist.get_user(flask.g.user.username)
-        msg = "User exists already, just an update."
-        logger.info(msg)
+        flask.current_app.arborist.get_user(flask.g.user.username)
+        logger.info("User exists already, just an update.")
     except ArboristError as e:
         if e.code != 404:
             raise
@@ -82,16 +100,23 @@ def update_user(current_session, additional_info):
             flask.g.user.username,
         )
         if not additional_info_tmp:
-            raise Exception("The user hasn't shared its information.")
-            
+            raise UserError("The user hasn't shared its information.")
+
         register_arborist_user(flask.g.user)
-        flask.current_app.mailchimp.subscribe(
-            email=flask.g.user.username,
-            first_name=additional_info_tmp.get("firstName", ""),
-            last_name=additional_info_tmp.get("lastName", "")
-        )
+        if mailchimp_configured:
+            # Mark the subscription as pending until Mailchimp confirms it.
+            additional_info_tmp[MAILCHIMP_SUBSCRIBED_KEY] = False
 
     udm.update_user(current_session, flask.g.user.username, additional_info_tmp)
+
+    # Only a pending subscription (flag explicitly False) is attempted, so users
+    # who pre-date this flag are never (re)subscribed.
+    pending = additional_info_tmp.get(MAILCHIMP_SUBSCRIBED_KEY) is False
+    if mailchimp_configured and pending:
+        _subscribe_to_mailchimp(
+            current_session, flask.g.user.username, additional_info_tmp
+        )
+
     return get_user_info(current_session, flask.g.user.username)
 
 

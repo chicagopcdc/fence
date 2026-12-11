@@ -42,6 +42,12 @@ def new_user(app):
 
 
 INFO = {"firstName": "Foo", "lastName": "Bar"}
+SUBSCRIBED = "mailchimp_subscribed"
+
+
+def saved(udm):
+    """additional_info passed to each udm.update_user call, in order."""
+    return [call.args[2] for call in udm.update_user.call_args_list]
 
 
 def test_new_user_is_registered_and_subscribed(app, user, patched):
@@ -49,10 +55,11 @@ def test_new_user_is_registered_and_subscribed(app, user, patched):
     new_user(app)
     assert run_update(app, user, INFO) == {"ok": True}
     register.assert_called_once_with(user)
-    udm.update_user.assert_called_once()
     app.mailchimp.subscribe.assert_called_once_with(
         email="user@example.com", first_name="Foo", last_name="Bar"
     )
+    # saved as pending first, then marked subscribed once Mailchimp confirms
+    assert [i[SUBSCRIBED] for i in saved(udm)] == [False, True]
 
 
 def test_existing_user_is_not_subscribed_again(app, user, patched):
@@ -68,7 +75,29 @@ def test_mailchimp_failure_does_not_fail_registration(app, user, patched):
     new_user(app)
     app.mailchimp.subscribe.side_effect = Exception("mailchimp down")
     assert run_update(app, user, INFO) == {"ok": True}
-    udm.update_user.assert_called_once()
+    # stays pending so that a later update retries
+    assert [i[SUBSCRIBED] for i in saved(udm)] == [False]
+
+
+def test_failed_subscription_is_retried_on_next_update(app, user, patched):
+    udm, register = patched
+    user.additional_info = {**INFO, SUBSCRIBED: False}
+    assert run_update(app, user, {}) == {"ok": True}
+    register.assert_not_called()
+    app.mailchimp.subscribe.assert_called_once()
+    assert [i[SUBSCRIBED] for i in saved(udm)] == [False, True]
+
+
+def test_already_subscribed_user_is_not_retried(app, user, patched):
+    user.additional_info = {**INFO, SUBSCRIBED: True}
+    run_update(app, user, {})
+    app.mailchimp.subscribe.assert_not_called()
+
+
+def test_user_predating_the_flag_is_never_subscribed(app, user, patched):
+    user.additional_info = dict(INFO)
+    run_update(app, user, {"institution": "X"})
+    app.mailchimp.subscribe.assert_not_called()
 
 
 def test_missing_mailchimp_config_does_not_fail_registration(app, user, patched):
@@ -77,7 +106,8 @@ def test_missing_mailchimp_config_does_not_fail_registration(app, user, patched)
     app.mailchimp = None
     assert run_update(app, user, INFO) == {"ok": True}
     register.assert_called_once_with(user)
-    udm.update_user.assert_called_once()
+    # no flag is recorded when there is nothing to subscribe to
+    assert [SUBSCRIBED in i for i in saved(udm)] == [False]
 
 
 def test_new_user_without_info_is_a_user_error(app, user, patched):
